@@ -1,137 +1,100 @@
+const mongoose = require('mongoose');
 const Rubrique = require('../models/rubriques');
+const { HttpError, isNonEmptyString } = require('../lib/http');
+
+const MAX_POSITIONS = 1000;
 
 exports.addRubrique = async (req, res) => {
-  const { name } = req.body;
-  if (!name) {
-    return res.status(400).json({ result: false, error: "Champ 'name' manquant" });
+  const { name } = req.body || {};
+  if (!isNonEmptyString(name, 100)) {
+    throw new HttpError(400, "Champ 'name' manquant");
   }
-
-  const user = req.user;
-
-  const existing = await Rubrique.findOne({ name, user: user._id });
-  if (existing) {
-    return res.status(400).json({ result: false, error: `La rubrique '${name}' existe déjà` });
-  }
+  const user = req.user._id;
 
   try {
-    const rub = new Rubrique({
+    const rub = await Rubrique.create({
       name,
-      user: user._id,
-      position: (await Rubrique.countDocuments({ user: user._id })) + 1,
-      liens: []
+      user,
+      position: (await Rubrique.countDocuments({ user })) + 1,
+      liens: [],
     });
-
-    const saved = await rub.save();
-    res.status(200).json({ result: true, data: saved });
+    res.status(200).json({ result: true, data: rub });
   } catch (err) {
-    console.error("Erreur d'enregistrement :", err);
-    res.status(500).json({ result: false, error: "Erreur serveur" });
+    if (err.code === 11000) throw new HttpError(409, `La rubrique '${name.trim()}' existe déjà`);
+    throw err;
   }
 };
 
 exports.getRubriques = async (req, res) => {
-  const user = req.user;
-  if (!user) {
-    return res.status(400).json({ result: false, error: "Utilisateur inexistant" });
-  }
-
-  try {
-    const rubriques = await Rubrique.aggregate([
-      { $match: { user: user._id } },
-      {$lookup: {
-      from: "liens", // Nom de la collection à joindre
-      localField: "liens", // Champ dans la collection courante (ex: "authorId")
-      foreignField: "_id", // Champ dans l'autre collection (ex: "_id" de l'auteur)
-      as: "liens" // Nom du champ qui contiendra les résultats joints
-      }},
-      { $addFields: { number: { $size: '$liens' } } },
-      { $sort: { position: 1 } }
-    ]);
-
-    res.status(200).json({ result: true, data: rubriques });
-  } catch (err) {
-    console.error("Erreur de lecture :", err);
-    res.status(500).json({ result: false, error: "Erreur serveur" });
-  }
+  const rubriques = await Rubrique.aggregate([
+    { $match: { user: req.user._id } },
+    { $sort: { position: 1 } },
+    {
+      $lookup: {
+        from: 'liens',
+        localField: 'liens',
+        foreignField: '_id',
+        as: 'liens',
+      },
+    },
+    { $addFields: { number: { $size: '$liens' } } },
+    { $project: { __v: 0, 'liens.__v': 0 } },
+  ]);
+  res.status(200).json({ result: true, data: rubriques });
 };
 
 exports.upDateNameRubriques = async (req, res) => {
   const { id } = req.params;
-  console.log("ID de la rubrique à modifier :", id);
-
-  const { name } = req.body;
-  if (!name) {
-    return res.status(400).json({ result: false, error: "Champ 'name' manquant" });
+  const { name } = req.body || {};
+  if (!mongoose.isValidObjectId(id)) {
+    throw new HttpError(400, 'ID de rubrique invalide');
+  }
+  if (!isNonEmptyString(name, 100)) {
+    throw new HttpError(400, "Champ 'name' manquant");
   }
 
-  const user = req.user;
   try {
-    const rub = await Rubrique.findOne({ _id: id, user: user._id });
-    if (!rub) {
-      return res.status(404).json({ result: false, error: "Rubrique inexistante" });
-    }
-
-    rub.name = name;
-    const saved = await rub.save();
-    res.status(200).json({ result: true, data: saved });
+    const rub = await Rubrique.findOneAndUpdate(
+      { _id: id, user: req.user._id },
+      { $set: { name: name.trim() } },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!rub) throw new HttpError(404, 'Rubrique inexistante');
+    res.status(200).json({ result: true, data: rub });
   } catch (err) {
-    console.error("Erreur de modification :", err);
-    res.status(500).json({ result: false, error: "Erreur serveur" });
+    if (err.code === 11000) throw new HttpError(409, `La rubrique '${name.trim()}' existe déjà`);
+    throw err;
   }
 };
 
+// Reçoit [{ _id, position }, …] et met à jour l'ordre des rubriques
 exports.upDatePositions = async (req, res) => {
+  const { data } = req.body || {};
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new HttpError(400, "Le champ 'data' doit être un tableau [{ _id, position }]");
+  }
+  if (data.length > MAX_POSITIONS) {
+    throw new HttpError(413, `Trop de données envoyées. La limite est fixée à ${MAX_POSITIONS} éléments.`);
+  }
+  const valide = data.every(
+    (el) => el && mongoose.isValidObjectId(el._id) && Number.isInteger(el.position)
+  );
+  if (!valide) {
+    throw new HttpError(400, 'Chaque élément doit avoir un _id valide et une position entière');
+  }
+
   const user = req.user._id;
-  const bodyData = req.body.data;
-  
-  if (bodyData.length > 1000) {
-      return res.status(413).json({
-          result: false,
-          error: "Trop de données envoyées. La limite est fixée à 1000 éléments."
-        });
-    }
-    console.log(bodyData[0]);
-    
-    const updates = bodyData.map(({ _id, position }) => ({
-        updateOne: {
-            filter: { user: user, _id: _id },
-            update: { $set: { position } }
-        }
-    }));
-    console.log(updates[0].update);
+  const { matchedCount } = await Rubrique.bulkWrite(
+    data.map(({ _id, position }) => ({
+      updateOne: { filter: { user, _id }, update: { $set: { position } } },
+    }))
+  );
 
-  try {
-    const {modifiedCount, matchedCount } = await Rubrique.bulkWrite(updates);
-
-    if (modifiedCount>0) {
-      if (matchedCount === bodyData.length) {
-        if (modifiedCount === bodyData.length) {
-          return res.status(200).json({
-            result: true,
-            data: "Toutes les données ont bien été modifiées"
-          });
-        } else {
-          return res.status(207).json({
-            result: false,
-            error: `${modifiedCount} données sur ${bodyData.length} modifiées`
-          });
-        }
-      } else {
-        return res.status(404).json({
-          result: false,
-          error: `${modifiedCount} données sur ${bodyData.length} non identifiées`
-        });
-      }
-    } else {
-      return res.status(500).json({
-        result: false,
-        error: "Modifications non réalisées"
-      });
-    }
-  } catch (err) {
-    return res.status(500).json({
+  if (matchedCount !== data.length) {
+    return res.status(404).json({
       result: false,
-      error: err.message || "Erreur serveur"
+      error: `${data.length - matchedCount} rubrique(s) sur ${data.length} introuvable(s)`,
     });
   }
+  res.status(200).json({ result: true, data: 'Toutes les données ont bien été modifiées' });
 };

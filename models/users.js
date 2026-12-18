@@ -1,17 +1,31 @@
 const mongoose = require('mongoose');
-const { token } = require('morgan');
 
-const userSchema = mongoose.Schema({
-  username: String,
-  firstname: String,
-  email: { type: String, validate: {
-   validator: function(value) {
-     return /\S+@\S+\.\S+/.test(value);
-   },
-   message: 'Email invalide.'}},
-  password: String,
-});
+const userSchema = new mongoose.Schema(
+  {
+    username: { type: String, required: true, trim: true, maxlength: 50 },
+    firstname: { type: String, required: true, trim: true, maxlength: 50 },
+    email: {
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true,
+      maxlength: 254,
+      match: [/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Email invalide.'],
+    },
+    // Jamais renvoyé par défaut : il faut demander explicitement .select('+password').
+    password: { type: String, required: true, select: false },
+  },
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (_doc, ret) => {
+        delete ret.password;
+        delete ret.__v;
+        return ret;
+      },
+    },
+  }
+);
 
-const User = mongoose.model('users', userSchema);
-
-module.exports = User;
+module.exports = mongoose.model('users', userSchema);

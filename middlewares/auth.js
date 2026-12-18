@@ -1,29 +1,27 @@
-require('dotenv').config();
 const User = require('../models/users');
-const jwt = require('jsonwebtoken');
+const { verifyAccessToken } = require('../lib/tokens');
 
 async function checkToken(req, res, next) {
-  
-  const auth = req.headers.authorization;
-  const token = auth && auth.split(' ')[1];
-
-  if (!token) {
-    return res.status(400).json({ result:false, error: 'no token' });
+  const [scheme, token] = (req.headers.authorization || '').split(' ');
+  if (scheme !== 'Bearer' || !token) {
+    return res.status(401).json({ result: false, error: 'no token' });
   }
 
+  let payload;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id);
-    if (!user) {
-      return res.status(401).json({ result:false, error: 'no consistant user' });
-    }
-    req.user = user;
-    next();
+    payload = verifyAccessToken(token);
   } catch (err) {
-    return res.status(500).json({ result:false, error: 'Server error during token validation' });
+    const error = err.name === 'TokenExpiredError' ? 'token expired' : 'invalid token';
+    return res.status(401).json({ result: false, error });
   }
+
+  const user = await User.findById(payload.id).lean();
+  if (!user) {
+    return res.status(401).json({ result: false, error: 'no consistant user' });
+  }
+  delete user.__v;
+  req.user = user; // sans le mot de passe (select: false)
+  next();
 }
-
-
 
 module.exports = { checkToken };

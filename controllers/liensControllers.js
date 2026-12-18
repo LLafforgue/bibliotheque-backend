@@ -1,182 +1,139 @@
+const mongoose = require('mongoose');
+const config = require('../config');
 const Lien = require('../models/liens');
 const Rubrique = require('../models/rubriques');
-const {hasVideo} = require('../middlewares/hasVideo')
-const { JSDOM } = require('jsdom');
+const { checkUrl } = require('../lib/url');
+const { fetchPage } = require('../lib/fetchPage');
+const { pageInfo } = require('../lib/pageInfo');
+const { HttpError, isNonEmptyString } = require('../lib/http');
 
+const MAX_LIENS_PAR_REQUETE = 20;
+const CONCURRENCE = 5;
 
-async function getFaviconUrl(url) {
-  try {
-    const dom = await JSDOM.fromURL(url);
-    const document = dom.window.document;
-    let faviconUrl = document.querySelector("link[rel*='icon']")?.href;
-    if (!faviconUrl) {
-      // Si aucun favicon n'est trouvé, utiliser l'URL par défaut
-      faviconUrl = new URL("/favicon.ico", url).href;
-    } 
-    else if (!faviconUrl.startsWith("http")) {
-      // Si l'URL est relative, la rendre absolue
-      faviconUrl = new URL(faviconUrl, url).href;
+const asStringArray = (value, max) =>
+  Array.isArray(value) ? value.filter((v) => isNonEmptyString(v, max)).map((v) => v.trim()) : [];
+
+// Exécute `worker` sur chaque élément, au plus `limit` à la fois.
+async function mapWithLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function run() {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
     }
-    return faviconUrl;
-  } 
-  catch (error) {
-    console.error("Erreur lors de la récupération du favicon :", error);
-    return null;
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+}
+
+async function traiterLien(lien, user) {
+  const href = typeof lien?.href === 'string' ? lien.href.trim() : '';
+  const check = checkUrl(href, config.allowedTlds);
+  if (!check.ok) {
+    // URL refusée AVANT tout appel réseau (protection SSRF)
+    return { error: true, href, message: `URL refusée : ${check.reason}` };
+  }
+
+  let info = { video: false, favicon: null };
+  try {
+    const { html, finalUrl } = await fetchPage(check.url.href);
+    info = pageInfo(html, finalUrl);
+  } catch (err) {
+    // La page est inaccessible : on enregistre quand même le lien, sans vidéo ni favicon.
+    console.warn(`Analyse impossible pour ${href} : ${err.message}`);
+  }
+
+  try {
+    const saved = await Lien.create({
+      href,
+      description: isNonEmptyString(lien.description) ? lien.description : '',
+      motsClefs: asStringArray(lien.motsClefs, 50),
+      user,
+      video: info.video,
+      favicon: info.favicon,
+    });
+    return { saved, salles: asStringArray(lien.salles, 100) };
+  } catch (err) {
+    const message = err.code === 11000 ? 'Lien déjà enregistré' : err.message;
+    return { error: true, href, message };
   }
 }
 
+// Ajouter un ou plusieurs liens, et les ranger dans leurs rubriques ("salles")
 exports.ajoutLiens = async (req, res) => {
-const { data } = req.body;
+  const { data } = req.body || {};
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new HttpError(400, "Le champ 'data' doit être un tableau de liens");
+  }
+  if (data.length > MAX_LIENS_PAR_REQUETE) {
+    throw new HttpError(413, `${MAX_LIENS_PAR_REQUETE} liens maximum par requête`);
+  }
+
   const user = req.user._id;
+  const resultats = await mapWithLimit(data, CONCURRENCE, (lien) => traiterLien(lien, user));
 
-  try {
-    // Vérification des vidéos et sauvegarde des liens
-    const promesses = data.map(async (lien) =>
-       {
-        try {
-          const video = await hasVideo(lien.href);
+  const liensSauvegardes = resultats.filter((r) => !r.error);
+  const erreurs = resultats.filter((r) => r.error);
 
-          const favicon = await getFaviconUrl(lien.href);
-          
-          const nouveauLien = new Lien({
-            href: lien.href,
-            description: lien.description || "",
-            video,
-            motsClefs: lien.motsClefs || [],
-            user,
-            favicon
-          });
+  // Regroupe les _id des liens par rubrique
+  const liensParSalle = new Map();
+  for (const { saved, salles } of liensSauvegardes) {
+    for (const salle of salles) {
+      if (!liensParSalle.has(salle)) liensParSalle.set(salle, []);
+      liensParSalle.get(salle).push(saved._id);
+    }
+  }
 
-          return await nouveauLien.save();
-        } 
-        catch (error) {
-          console.error(`Erreur lors du traitement de ${lien.href}:`, error.message);
-          return { error: true, href: lien.href, message: error.message };
-        }
-      
-  });
-
-    const results = await Promise.allSettled(promesses);
-
-    // Séparation succès / erreurs
-    const liensSauvegardes = [];
-    const erreurs = [];
-
-    results.forEach((r) => {
-      if (r.status === "fulfilled") {
-        if (r.value && !r.value.error) {
-          liensSauvegardes.push(r.value);
-        } 
-        else if (r.value?.error) {
-          erreurs.push(r.value);
-        }
-      } 
-      else {
-        erreurs.push({ error: true, message: r.reason?.message || "Unknown error" });
-      }
-    });
-
-    // Indexation rapide par href
-    const mapLiens = new Map(liensSauvegardes.map((l) => [l.href, l]));
-
-    // Regroupe les _id des liens par salle
-    const liensParSalle = {};
-    data.forEach((lien) => {
-
-      lien.salles.forEach((salle) => {
-        const lienSauvegarde = mapLiens.get(lien.href);
-        if (lienSauvegarde) {
-          if (!liensParSalle[salle]) liensParSalle[salle] = [];
-          liensParSalle[salle].push(lienSauvegarde._id);
-        }
-      });
-
-    });
-
-    // Mise à jour des rubriques
-    const operationsBulk = Object.entries(liensParSalle).map(([salle, lienIds]) => ({
+  if (liensParSalle.size > 0) {
+    // Les rubriques créées à la volée sont placées à la fin.
+    const base = await Rubrique.countDocuments({ user });
+    const operations = [...liensParSalle].map(([salle, lienIds], i) => ({
       updateOne: {
         filter: { name: salle, user },
-        update: { $addToSet: { liens: { $each: lienIds } } },
-        upsert: true, // au besoin : crée la rubrique si elle n'existe pas
+        update: {
+          $addToSet: { liens: { $each: lienIds } },
+          $setOnInsert: { position: base + i + 1 },
+        },
+        upsert: true,
       },
     }));
-
-    if (operationsBulk.length > 0) {
-      await Rubrique.bulkWrite(operationsBulk);
-    }
-
-    // Réponse
-    res.status(200).json({
-      result: true,
-      data: {
-        liensSauvegardes: liensSauvegardes.length,
-        erreurs: erreurs.length,
-        sallesMisesAJour: Object.keys(liensParSalle).length,
-      },
-      erreurs, // facultatif, à retirer si tu veux garder la réponse plus "light"
-      message: "Liens traités avec succès",
-    });
-  } catch (error) {
-    console.error("Erreur serveur:", error);
-    res.status(500).json({ result: false, error: "Erreur serveur" });
+    await Rubrique.bulkWrite(operations);
   }
+
+  res.status(200).json({
+    result: true,
+    data: {
+      liensSauvegardes: liensSauvegardes.length,
+      erreurs: erreurs.length,
+      sallesMisesAJour: liensParSalle.size,
+    },
+    erreurs,
+    message: 'Liens traités',
+  });
 };
 
+// Inverse le statut favori d'un lien
 exports.favoris = async (req, res) => {
-  const { lienId } = req.params;  // Suppose que la route est définie avec `/:lienId`
-  // console.log(lienId)
-  const userId = req.user?._id;
-
-  try {
-    const update = await Lien.updateOne(
-      { user: userId, _id: lienId },
-       [
-        {
-        $set: { favoris: { $not: ["$favoris"] } }
-        }
-       ]
-    );
-
-    if (update.matchedCount === 0) {
-      return res.status(404).json({ result: false, error: "Lien non trouvé" });
-    }
-
-    if (!update.acknowledged) {
-      return res.status(500).json({ result: false, error: "Échec de la mise à jour" });
-    }
-
-    // Succès
-    res.json({
-      result: true,
-      data: {
-        matched: update.matchedCount > 0,
-        modified: update.modifiedCount > 0,
-        favoris: update.modifiedCount > 0 ? !req.body.favoris : undefined
-      }
-    });
-
-  } 
-  catch (err) {
-    console.error("Erreur serveur:", err);
-    res.status(500).json({
-      result: false,
-      error: err?.message?.includes("Cast to ObjectId failed")
-        ? "ID de lien invalide"
-        : "Erreur serveur"
-    });
+  const { lienId } = req.params;
+  if (!mongoose.isValidObjectId(lienId)) {
+    throw new HttpError(400, 'ID de lien invalide');
   }
-}
 
-exports.allFavoris = async (req,res) => {
-  const user = req.user?._id;
-
-  try{
-    const fav = await Lien.find({user, favoris: true})
-    if(fav.length) return res.json({result: true, data: fav})
-    res.status(400).json({result: false, error:'Pas de favoris'});
-  } 
-  catch (err) {
-    res.status(500).json({result: false, error:err?.message})
+  const lien = await Lien.findOneAndUpdate(
+    { user: req.user._id, _id: lienId },
+    [{ $set: { favoris: { $not: ['$favoris'] } } }],
+    { returnDocument: 'after', updatePipeline: true, projection: { favoris: 1 } }
+  );
+  if (!lien) {
+    throw new HttpError(404, 'Lien non trouvé');
   }
-}
+
+  res.json({ result: true, data: { matched: true, modified: true, favoris: lien.favoris } });
+};
+
+// Récupérer l'ensemble des liens favoris d'un utilisateur (tableau vide si aucun)
+exports.allFavoris = async (req, res) => {
+  const fav = await Lien.find({ user: req.user._id, favoris: true }).sort({ createdAt: -1 });
+  res.json({ result: true, data: fav });
+};

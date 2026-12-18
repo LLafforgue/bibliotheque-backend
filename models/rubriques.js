@@ -1,14 +1,17 @@
 const mongoose = require('mongoose');
 
+const rubriqueSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 100 },
+    user: { type: mongoose.Schema.Types.ObjectId, ref: 'users', required: true },
+    liens: [{ type: mongoose.Schema.Types.ObjectId, ref: 'liens' }],
+    position: { type: Number, default: 0 },
+  },
+  { timestamps: true, toJSON: { versionKey: false } }
+);
 
-const rubriqueSchema = mongoose.Schema({
-  name: String,
-  createdAt: {type: Date, default: Date.now },
-  user: { type: mongoose.Schema.Types.ObjectId, ref: 'users' },
-  liens: [{ type: mongoose.Schema.Types.ObjectId, ref: 'liens' }],
-  position: Number
-});
+// Un nom de rubrique est unique par utilisateur (remplace le findOne préalable).
+rubriqueSchema.index({ user: 1, name: 1 }, { unique: true });
+rubriqueSchema.index({ user: 1, position: 1 });
 
-const Rubrique = mongoose.model('rubriques', rubriqueSchema);
-
-module.exports = Rubrique;
+module.exports = mongoose.model('rubriques', rubriqueSchema);

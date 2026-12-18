@@ -1,101 +1,108 @@
-const User = require('../models/users');
 const bcrypt = require('bcrypt');
-const createToken = require('../createToken');
-const pattern = /^(?=.*[A-Z])(?=.*\d)(?=.*[&*$#@+_]).{8,}$/;
-const jwt = require('jsonwebtoken')
+const mongoose = require('mongoose');
+const config = require('../config');
+const User = require('../models/users');
+const PasswordReset = require('../models/passwordResets');
+const { createAccessToken, createResetToken, hashToken } = require('../lib/tokens');
+const { sendPasswordResetMail } = require('../lib/mailer');
+const { HttpError, isNonEmptyString, PASSWORD_PATTERN } = require('../lib/http');
 
+const normalizeEmail = (email) => email.trim().toLowerCase();
 
 exports.register = async (req, res) => {
-  
-  if (Object.keys(User.schema.paths).slice(0,4).some(el=>!req.body[el]||!req.body[el].length)) {
-    return res.status(400).json({ result: false, error: 'Missing or empty fields' });
+  const { username, firstname, email, password } = req.body || {};
+  if (![username, firstname, email, password].every((v) => isNonEmptyString(v, 254))) {
+    throw new HttpError(400, 'Missing or empty fields');
+  }
+  if (!PASSWORD_PATTERN.test(password)) {
+    throw new HttpError(400, 'Invalid password');
   }
 
-  if(!(pattern.test(req.body.password)))
-    return res.status(400).json({ result: false, error: 'Invalid password' })
-
-  // Check if the user has not already been registered
-  const data = await User.findOne({ email: req.body.email })
-  if (data === null) {
-    try{
-      const hash = bcrypt.hashSync(req.body.password, 10);
-
-      const newUser = new User({
-        username: req.body.username,
-        firstname: req.body.firstname,
-        email: req.body.email,
-        password: hash,
-      });
-
-      const saved = await newUser.save()
-        console.log('User saved: '+saved);
-        // Create a token
-        const {email} = req.body;
-        const token = await createToken({saved, email});
-
-      res.status(201).json({ result: true, data: saved, token });
-      } catch (error){
-        console.log('An error appears: '+error)
-        res.status(500).json({result: false, error});
-        }
-      }else {
-      // User already exists in database
-      res.status(400).json({ result: false, error: 'User already exists' });
-    }
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const user = await User.create({ username, firstname, email, password: hash });
+    const token = createAccessToken(user);
+    res.status(201).json({ result: true, data: user.toJSON(), token });
+  } catch (err) {
+    if (err.code === 11000) throw new HttpError(409, 'User already exists');
+    throw err;
   }
+};
 
 exports.login = async (req, res) => {
-
-  //check fields
-  const {password, email}=req.body;
-
-  if (!password||!email) {
-    res.json({ result: false, error: 'Missing or empty fields' });
-    return;
+  const { email, password } = req.body || {};
+  if (!isNonEmptyString(email, 254) || !isNonEmptyString(password, 200)) {
+    throw new HttpError(400, 'Missing or empty fields');
   }
 
-  try{
+  const user = await User.findOne({ email: normalizeEmail(email) }).select('+password');
+  const ok = user && (await bcrypt.compare(password, user.password));
+  if (!ok) {
+    throw new HttpError(401, 'User not found or wrong password');
+  }
+  res.json({ result: true, data: user.toJSON(), token: createAccessToken(user) });
+};
 
-  // Check if the user exists in database
-  const data = await User.findOne({ email: req.body.email });
-    if (data && bcrypt.compareSync(req.body.password, data.password)){
-      const token = await createToken(data._id, data.email);
-      res.json({ result: true, data, token });
-      return;
-    }else{
-      res.status(401).json({ result: false, error: 'User not found or wrong password' });
+exports.me = (req, res) => {
+  res.json({ result: true, data: req.user });
+};
+
+// Toujours la même réponse, que l'email existe ou non (pas d'énumération de comptes).
+exports.forgotPassword = async (req, res) => {
+  const { email } = req.body || {};
+  if (!isNonEmptyString(email, 254)) {
+    throw new HttpError(400, 'Email is required');
+  }
+
+  const user = await User.findOne({ email: normalizeEmail(email) });
+  if (user) {
+    await PasswordReset.deleteMany({ user: user._id });
+    const { token, tokenHash } = createResetToken();
+    await PasswordReset.create({
+      user: user._id,
+      tokenHash,
+      expiresAt: new Date(Date.now() + config.resetTokenTtlMinutes * 60 * 1000),
+    });
+    const link = `${config.frontendUrl}/nvpassword/${token}`;
+    try {
+      await sendPasswordResetMail(user.email, link);
+    } catch (err) {
+      console.error('Envoi du mail de réinitialisation impossible :', err.message);
     }
-    }catch(err){
-      console.log('An error appears: '+err)
-      res.status(500).json({result: false, error:'Server error'})
-  };
+  }
+
+  res.json({
+    result: true,
+    message: 'Si un compte existe pour cet email, un lien de réinitialisation a été envoyé',
+  });
 };
 
 exports.resetPassword = async (req, res) => {
-  const { token } = req.params;
-  const { password } = req.body;
+  // Le jeton est attendu dans le corps ; l'ancien format (dans l'URL) reste accepté.
+  const token = (req.body && req.body.token) || req.params.token;
+  const { password } = req.body || {};
 
-  if (!token || !password) {
-    return res.status(400).json({ result: false, error: 'Missing or empty fields' });
+  if (!isNonEmptyString(token, 200) || !isNonEmptyString(password, 200)) {
+    throw new HttpError(400, 'Missing or empty fields');
   }
-  if(!(pattern.test(password)))
-    return res.status(400).json({ result: false, error: 'Invalid password' })
+  if (!PASSWORD_PATTERN.test(password)) {
+    throw new HttpError(400, 'Invalid password');
+  }
 
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id);
+  // findOneAndDelete : le jeton est consommé, il ne pourra pas resservir.
+  const reset = await PasswordReset.findOneAndDelete({
+    tokenHash: hashToken(token),
+    // trusted() : opérateur écrit par nous, pas par l'utilisateur (sanitizeFilter est actif)
+    expiresAt: mongoose.trusted({ $gt: new Date() }),
+  });
+  if (!reset) {
+    throw new HttpError(400, 'Invalid or expired link');
+  }
 
-    if (!user) {
-      return res.status(404).json({ result: false, error: 'User not found' });
-    }
-    const hash = bcrypt.hashSync(password, 10);
-    user.password = hash;
-    await user.save();
-    res.json({ result: true, message: 'Password updated successfully' });
-  } catch (error) {
-    if (error?.name === 'TokenExpiredError') {
-      return res.status(401).json({ result: false, error: 'Token expired' });
-    }
-    res.status(500).json({ result: false, error: 'Server error' });
-  };
+  const hash = await bcrypt.hash(password, 10);
+  const updated = await User.updateOne({ _id: reset.user }, { $set: { password: hash } });
+  if (updated.matchedCount === 0) {
+    throw new HttpError(404, 'User not found');
+  }
+  res.json({ result: true, message: 'Password updated successfully' });
 };

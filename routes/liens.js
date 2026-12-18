@@ -1,16 +1,15 @@
-var express = require('express');
-var router = express.Router();
-const {ajoutLiens, favoris, allFavoris} = require('../controllers/liensControllers')
-const Lien = require('../models/liens');
+const express = require('express');
+const { ajoutLiens, favoris, allFavoris } = require('../controllers/liensControllers');
 
+const router = express.Router();
 
-//Ajouter un ou plusieurs liens
+// Ajouter un ou plusieurs liens
 router.post('/', ajoutLiens);
-  
-//Mise à du statu de favoris d'un lien
+
+// Inverser le statut favori d'un lien
 router.put('/favoris/:lienId', favoris);
 
-//Récupérer l'ensemble des liens favoris d'un user
+// Récupérer l'ensemble des liens favoris de l'utilisateur
 router.get('/favoris', allFavoris);
 
 module.exports = router;
