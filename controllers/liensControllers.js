@@ -12,12 +12,14 @@ async function getFaviconUrl(url) {
     if (!faviconUrl) {
       // Si aucun favicon n'est trouvé, utiliser l'URL par défaut
       faviconUrl = new URL("/favicon.ico", url).href;
-    } else if (!faviconUrl.startsWith("http")) {
+    } 
+    else if (!faviconUrl.startsWith("http")) {
       // Si l'URL est relative, la rendre absolue
       faviconUrl = new URL(faviconUrl, url).href;
     }
     return faviconUrl;
-  } catch (error) {
+  } 
+  catch (error) {
     console.error("Erreur lors de la récupération du favicon :", error);
     return null;
   }
@@ -25,7 +27,7 @@ async function getFaviconUrl(url) {
 
 exports.ajoutLiens = async (req, res) => {
 const { data } = req.body;
-  const user = req.user._id; // fourni par ton middleware d'auth
+  const user = req.user._id;
 
   try {
     // Vérification des vidéos et sauvegarde des liens
@@ -45,10 +47,9 @@ const { data } = req.body;
             favicon
           });
 
-          
-
           return await nouveauLien.save();
-        } catch (error) {
+        } 
+        catch (error) {
           console.error(`Erreur lors du traitement de ${lien.href}:`, error.message);
           return { error: true, href: lien.href, message: error.message };
         }
@@ -65,10 +66,12 @@ const { data } = req.body;
       if (r.status === "fulfilled") {
         if (r.value && !r.value.error) {
           liensSauvegardes.push(r.value);
-        } else if (r.value?.error) {
+        } 
+        else if (r.value?.error) {
           erreurs.push(r.value);
         }
-      } else {
+      } 
+      else {
         erreurs.push({ error: true, message: r.reason?.message || "Unknown error" });
       }
     });
@@ -79,6 +82,7 @@ const { data } = req.body;
     // Regroupe les _id des liens par salle
     const liensParSalle = {};
     data.forEach((lien) => {
+
       lien.salles.forEach((salle) => {
         const lienSauvegarde = mapLiens.get(lien.href);
         if (lienSauvegarde) {
@@ -86,6 +90,7 @@ const { data } = req.body;
           liensParSalle[salle].push(lienSauvegarde._id);
         }
       });
+
     });
 
     // Mise à jour des rubriques
@@ -120,7 +125,7 @@ const { data } = req.body;
 
 exports.favoris = async (req, res) => {
   const { lienId } = req.params;  // Suppose que la route est définie avec `/:lienId`
-  console.log(lienId)
+  // console.log(lienId)
   const userId = req.user?._id;
 
   try {
@@ -151,7 +156,8 @@ exports.favoris = async (req, res) => {
       }
     });
 
-  } catch (err) {
+  } 
+  catch (err) {
     console.error("Erreur serveur:", err);
     res.status(500).json({
       result: false,
@@ -166,10 +172,11 @@ exports.allFavoris = async (req,res) => {
   const user = req.user?._id;
 
   try{
-    const fav = await Lien.find({user, favoris:true})
-    if(fav.length) return res.json({result:true, data:fav})
+    const fav = await Lien.find({user, favoris: true})
+    if(fav.length) return res.json({result: true, data: fav})
     res.status(400).json({result: false, error:'Pas de favoris'});
-  } catch (err) {
-    res.status(500).json({result:false, error:err?.message})
+  } 
+  catch (err) {
+    res.status(500).json({result: false, error:err?.message})
   }
 }

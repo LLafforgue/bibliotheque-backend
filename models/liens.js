@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+console.log('\x1b[1mTest\x1b[0m' + process.env.ALLOWED_TLDS)
 const ALLOWED_DOMAINS = process.env.ALLOWED_TLDS.split(',').join('|')
 const patern = new RegExp(
   `^https?://(?:[a-z0-9-]+\.)+?(?:${ALLOWED_DOMAINS})(?:\\/[^?#]*)?(?:\\?[^#]*)?(?:#.*)?$`,
